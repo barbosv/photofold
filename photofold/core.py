@@ -66,17 +66,24 @@ def is_media(path):
     return os.path.splitext(path)[1].lower() in MEDIA_EXTENSIONS
 
 
-def scan_media(source, stats):
+def scan_media(source, stats, exclude=None):
     """Yield media file paths under source, in walk order.
 
     Unreadable directories count as errors (this is the most plausible
     source of the original's one residual, unexplained error).
+    `exclude` is an absolute path pruned from the walk (the destination
+    tree, when the destination sits inside the source).
     """
     def _onerror(_err):
         stats.errors += 1
 
     for root, dirs, files in os.walk(source, onerror=_onerror):
-        dirs[:] = [d for d in dirs if d != TRASH_DIR_NAME]
+        dirs[:] = [
+            d for d in dirs
+            if d != TRASH_DIR_NAME
+            and (exclude is None
+                 or os.path.abspath(os.path.join(root, d)) != exclude)
+        ]
         for name in files:
             path = os.path.join(root, name)
             if is_media(path):
@@ -149,7 +156,9 @@ class Runner:
 
     # -- main ---------------------------------------------------------
     def run(self):
-        files = list(scan_media(self.source, self.stats))
+        files = list(scan_media(self.source, self.stats,
+                                exclude=scan_exclude_for(self.source,
+                                                         self.destination)))
         hashes = {}   # sha256 -> keeper path (original location)
         keepers = []  # (path, hash) in walk order
         # Phase 1: hash everything, trash duplicates.
@@ -241,17 +250,22 @@ class Runner:
         self._log("{} {} -> {}".format(verb, src, dst))
 
 
-def check_layout(source, destination):
-    """Refuse overlapping layouts, except source == destination (in-place)."""
+def scan_exclude_for(source, destination):
+    """Folder to prune from the scan, or None.
+
+    Nested layouts are allowed (since 0.1.1): the source may sit inside
+    the destination (e.g. a TEMP export folder on the target drive), and
+    the destination may sit inside the source. In the second case the
+    destination tree is pruned from the scan so already-filed photos are
+    not treated as source material. In-place mode (source == destination)
+    prunes nothing: there, scanning the year folders is how files that
+    are already in place get detected.
+    """
     src = os.path.abspath(source)
     dst = os.path.abspath(destination)
-    if src == dst:
-        return
-    if dst.startswith(src + os.sep) or src.startswith(dst + os.sep):
-        raise ValueError(
-            "destination must not be inside source or vice versa "
-            "(unless they are the same folder): {} vs {}".format(src, dst)
-        )
+    if dst.startswith(src + os.sep):
+        return dst
+    return None
 
 
 def build_log_text(source, destination, mode, started, lines, stats):
