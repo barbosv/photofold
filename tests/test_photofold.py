@@ -5,10 +5,12 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from photofold import __version__, cli
+from photofold import core
 from photofold.core import Runner, scan_exclude_for
 from photofold.exif import jpeg_capture_date_from_bytes
 
@@ -219,6 +221,108 @@ class TestCliAndLog(PhotofoldTestCase):
         self.assertTrue(os.path.exists(already))
         self.assertTrue(os.path.exists(
             os.path.join(inner, "2019", "Mar", "loose.jpg")))
+
+
+class TestErrorLogging(PhotofoldTestCase):
+    def test_hash_failure_logs_error_line_and_run_continues(self):
+        bad = write(os.path.join(self.src, "bad.jpg"), b"junk")
+        write(os.path.join(self.src, "good.jpg"), make_exif_jpeg())
+        real_sha256_of = core.sha256_of
+
+        def flaky(path, **kwargs):
+            if path == bad:
+                raise OSError("Permission denied")
+            return real_sha256_of(path, **kwargs)
+
+        with mock.patch.object(core, "sha256_of", flaky):
+            stats, runner = self.run_tool()
+        self.assertEqual((stats.scanned, stats.moved, stats.errors), (2, 1, 1))
+        self.assertIn("ERROR {}: Permission denied".format(bad), runner.lines)
+        self.assertTrue(os.path.exists(bad))  # failed file is left alone
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "good.jpg")))
+
+    def test_move_failure_logs_error_line(self):
+        path = write(os.path.join(self.src, "pic.jpg"), make_exif_jpeg())
+        with mock.patch.object(core.shutil, "move",
+                               side_effect=OSError("No space left on device")):
+            stats, runner = self.run_tool()
+        # Decided, so counted as moved, plus one error; no MOVE line.
+        self.assertEqual((stats.moved, stats.errors), (1, 1))
+        self.assertIn("ERROR {}: No space left on device".format(path),
+                      runner.lines)
+        self.assertFalse(any(l.startswith("MOVE ") for l in runner.lines))
+        self.assertTrue(os.path.exists(path))
+
+    def test_trash_failure_logs_error_line(self):
+        blob = make_exif_jpeg(payload=b"same-content")
+        write(os.path.join(self.src, "a.jpg"), blob)
+        dupe = write(os.path.join(self.src, "sub", "b.jpg"), blob)
+        with mock.patch.object(core, "trash_file",
+                               side_effect=OSError("Trash unavailable")):
+            stats, runner = self.run_tool()
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (1, 1, 1))
+        self.assertIn("ERROR {}: Trash unavailable".format(dupe), runner.lines)
+        self.assertFalse(any(l.startswith("TRASH ") for l in runner.lines))
+        self.assertTrue(os.path.exists(dupe))  # never hard-deleted
+
+
+class TestPhotosLibrary(PhotofoldTestCase):
+    def test_photoslibrary_is_never_scanned(self):
+        library = os.path.join(self.src, "My Photos.PHOTOSLIBRARY")
+        inside = write(os.path.join(library, "originals", "hidden.jpg"),
+                       make_exif_jpeg(payload=b"library"))
+        write(os.path.join(self.src, "loose.jpg"), make_exif_jpeg())
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.scanned, stats.moved, stats.errors), (1, 1, 0))
+        self.assertTrue(os.path.exists(inside))  # untouched
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "loose.jpg")))
+
+
+class TestLivePhotoPairs(PhotofoldTestCase):
+    def test_pair_is_filed_on_the_images_date(self):
+        write(os.path.join(self.src, "IMG_1234.heic"), b"heic-bytes",
+              mtime=datetime(2021, 7, 4, 12, 0))
+        write(os.path.join(self.src, "IMG_1234.mov"), b"mov-bytes",
+              mtime=datetime(2019, 1, 15, 12, 0))  # would file 2019/Jan alone
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.moved, stats.errors), (2, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2021", "Jul", "IMG_1234.heic")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2021", "Jul", "IMG_1234.mov")))
+
+    def test_pair_shares_a_collision_suffix(self):
+        # Different content already filed under the image's name.
+        write(os.path.join(self.dst, "2021", "Jul", "IMG_1234.heic"),
+              b"other-bytes")
+        write(os.path.join(self.src, "IMG_1234.heic"), b"heic-bytes",
+              mtime=datetime(2021, 7, 4, 12, 0))
+        write(os.path.join(self.src, "IMG_1234.mov"), b"mov-bytes",
+              mtime=datetime(2021, 7, 4, 12, 0))
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.moved, stats.errors), (2, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2021", "Jul", "IMG_1234 (1).heic")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2021", "Jul", "IMG_1234 (1).mov")))
+
+    def test_duplicate_pair_member_trashed_twin_still_pairs(self):
+        blob = b"heic-bytes"
+        write(os.path.join(self.src, "IMG_1234.heic"), blob,
+              mtime=datetime(2021, 7, 4, 12, 0))
+        dupe = write(os.path.join(self.src, "sub", "IMG_1234.heic"), blob,
+                     mtime=datetime(2021, 7, 4, 12, 0))
+        write(os.path.join(self.src, "IMG_1234.mov"), b"mov-bytes",
+              mtime=datetime(2019, 1, 15, 12, 0))
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (1, 2, 0))
+        self.assertFalse(os.path.exists(dupe))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2021", "Jul", "IMG_1234.heic")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2021", "Jul", "IMG_1234.mov")))
 
 
 if __name__ == "__main__":

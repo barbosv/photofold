@@ -36,6 +36,23 @@ photofold SOURCE DESTINATION [--mode move|copy] [--dry-run] [--log PATH]
   at the target makes the incoming file a duplicate; different content
   gets a ` (1)`, ` (2)`, … suffix.
 * A file already sitting at exactly its target path is counted `skipped`.
+* **Failures are reported, not just counted** (0.1.2). Any file that
+  cannot be read, dated, moved, copied or trashed produces an
+  `ERROR <path>: <reason>` line, printed live and written to the log, and
+  the run continues with the next file. (The original wrote no error
+  lines — see the accounting note below — which made a run with
+  `errors=115` impossible to diagnose after the fact.)
+* **Photos libraries are never scanned into** (0.1.2). A folder whose
+  name ends in `.photoslibrary` is skipped entirely: its internals are
+  managed by Photos.app, not source material, so a stray run against
+  `~/Pictures` cannot pull in thumbnails and derivatives.
+* **Live Photos travel together** (0.1.2). An image and a video sharing
+  a file stem in the same folder (e.g. `IMG_1234.heic` + `IMG_1234.mov`)
+  are filed using the image's capture date for both, and if a name
+  collision forces a ` (1)` suffix on one member, the other takes the
+  same suffix so the pair keeps a shared stem. Duplicate handling stays
+  per file: if one member is trashed as a duplicate, its twin already
+  exists at the destination, and the other member still organizes.
 * Trashing is never a hard delete: on macOS the Finder is asked to trash
   the file (falling back to `~/.Trash`); elsewhere files go to a
   `.photofold-trash` folder inside the destination.
@@ -86,7 +103,9 @@ records successful operations only). The one residual error (2,362 vs
 unreadable directory during the walk. This rebuild reproduces that
 accounting deliberately: directory walk errors increment `errors` only,
 and failed file operations increment their category counter plus `errors`
-with no log line. Per-file failures never abort a run.
+with no log line. Per-file failures never abort a run. (This rebuild kept
+the decided-counter accounting, but since 0.1.2 each failure also writes
+an `ERROR <path>: <reason>` line; the summary line format is unchanged.)
 
 ### 1. Which files were scanned
 
@@ -189,7 +208,7 @@ trashed, no log line) (**guess**, by design).
 
 ```
 photofold/
-  __init__.py     version (0.1.0, honoring the original)
+  __init__.py     version (0.1.2)
   __main__.py     python -m photofold
   cli.py          argument parsing, log writing
   core.py         scan / dedupe / organize / trash / stats
