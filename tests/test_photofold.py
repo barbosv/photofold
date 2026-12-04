@@ -8,8 +8,8 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from photofold import cli
-from photofold.core import Runner, check_layout
+from photofold import __version__, cli
+from photofold.core import Runner, scan_exclude_for
 from photofold.exif import jpeg_capture_date_from_bytes
 
 
@@ -174,7 +174,7 @@ class TestCliAndLog(PhotofoldTestCase):
         self.assertEqual(len(logs), 1)
         with open(os.path.join(self.dst, logs[0]), encoding="utf-8") as fh:
             lines = fh.read().splitlines()
-        self.assertEqual(lines[0], "photofold 0.1.0")
+        self.assertEqual(lines[0], "photofold " + __version__)
         self.assertRegex(lines[1], r"^started: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$")
         self.assertEqual(lines[2], "source: " + os.path.abspath(self.src))
         self.assertEqual(lines[3], "destination: " + os.path.abspath(self.dst))
@@ -195,13 +195,30 @@ class TestCliAndLog(PhotofoldTestCase):
         self.assertTrue(os.path.exists(path))
         self.assertEqual(os.listdir(self.dst), [])
 
-    def test_overlapping_layout_refused(self):
-        with self.assertRaises(ValueError):
-            check_layout(self.src, os.path.join(self.src, "inner"))
-        with self.assertRaises(ValueError):
-            check_layout(os.path.join(self.src, "inner"), self.src)
-        check_layout(self.src, self.src)  # in-place is allowed
-        self.assertEqual(cli.main([self.src, os.path.join(self.src, "inner")]), 2)
+    def test_source_inside_destination_allowed(self):
+        # e.g. an export folder TEMP on the target drive, filed into the
+        # drive root: /Volumes/MY BOOK/TEMP -> /Volumes/MY BOOK
+        temp = os.path.join(self.dst, "TEMP")
+        write(os.path.join(temp, "pic.jpg"), make_exif_jpeg())
+        stats, _ = self.run_tool(source=temp, dest=self.dst, mode="copy")
+        self.assertEqual((stats.scanned, stats.copied, stats.errors), (1, 1, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "pic.jpg")))
+        self.assertIsNone(scan_exclude_for(temp, self.dst))
+
+    def test_destination_inside_source_is_pruned_from_scan(self):
+        inner = os.path.join(self.src, "filed")
+        already = write(os.path.join(inner, "2019", "Mar", "old.jpg"),
+                        make_exif_jpeg(payload=b"old"))
+        write(os.path.join(self.src, "loose.jpg"), make_exif_jpeg())
+        self.assertEqual(scan_exclude_for(self.src, inner), inner)
+        stats, _ = self.run_tool(source=self.src, dest=inner)
+        # Only the loose file is scanned; the destination tree is pruned,
+        # so the already-filed photo is neither rescanned nor touched.
+        self.assertEqual((stats.scanned, stats.moved, stats.errors), (1, 1, 0))
+        self.assertTrue(os.path.exists(already))
+        self.assertTrue(os.path.exists(
+            os.path.join(inner, "2019", "Mar", "loose.jpg")))
 
 
 if __name__ == "__main__":

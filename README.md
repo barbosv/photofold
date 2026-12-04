@@ -21,8 +21,12 @@ photofold SOURCE DESTINATION [--mode move|copy] [--dry-run] [--log PATH]
 
 * `SOURCE` and `DESTINATION` may be the same folder (in-place mode — this
   is how the original was used: it organized a whole external drive into
-  year folders at the drive's own root). Overlapping but unequal layouts
-  (destination inside source, or vice versa) are refused.
+  year folders at the drive's own root). Nested layouts are also allowed
+  (since 0.1.1): the source may sit inside the destination (e.g. a `TEMP`
+  export folder on the target drive, filed into the drive root), and the
+  destination may sit inside the source — in that case the destination
+  tree is skipped during the scan so already-filed photos are not treated
+  as source material.
 * `--mode move` (default) moves files; `--mode copy` copies them and never
   trashes anything (duplicates are counted as skipped instead).
 * `--dry-run` prints the planned `MOVE`/`TRASH` lines and a summary of

@@ -10,7 +10,7 @@ import sys
 from datetime import datetime
 
 from . import __version__
-from .core import Runner, build_log_text, check_layout, default_log_path
+from .core import Runner, build_log_text, default_log_path
 
 
 def build_parser():
@@ -41,11 +41,6 @@ def main(argv=None):
     destination = os.path.abspath(args.destination)
     if not os.path.isdir(source):
         print("photofold: source is not a folder: {}".format(source), file=sys.stderr)
-        return 2
-    try:
-        check_layout(source, destination)
-    except ValueError as exc:
-        print("photofold: {}".format(exc), file=sys.stderr)
         return 2
     if not args.dry_run:
         os.makedirs(destination, exist_ok=True)
