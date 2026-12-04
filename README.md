@@ -65,6 +65,15 @@ photofold SOURCE... --output DESTINATION [same options]
   same suffix so the pair keeps a shared stem. Duplicate handling stays
   per file: if one member is trashed as a duplicate, its twin already
   exists at the destination, and the other member still organizes.
+* **`.aae` edit sidecars travel with their photo** (0.2.2). An `.aae`
+  file holds one photo's edit adjustments and belongs to the media
+  file sharing its stem in the same folder — for iPhoto-style
+  originals, `IMG_O9732.aae` belongs to `IMG_9732`. It is filed in its
+  photo's month folder under its own name, sharing the photo's
+  collision suffix if there is one. A sidecar is never treated as a
+  duplicate: unedited photos carry byte-identical empty `.aae` files,
+  so identical content means nothing for a sidecar. An `.aae` whose
+  photo is not in the run is filed on its own by the usual date rules.
 * **HEIC and video dates come from inside the file** (0.2.1). A
   HEIC/HEIF image carries the same EXIF capture date as a JPEG, stored
   as a metadata item in its container, and a QuickTime/MP4 video

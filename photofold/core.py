@@ -23,6 +23,11 @@ Behavior reverse-engineered from the original's run logs (see README.md):
   * Organizing checks the whole target month folder for identical
     content, not just the same name, so a photo filed by an earlier
     run is recognized as a duplicate even under a different name.
+  * .aae edit sidecars are companions, not standalone media (0.2.2):
+    one belongs to the photo sharing its file stem, is filed in that
+    photo's month folder under its own name, and is never treated as
+    a duplicate -- unedited photos carry byte-identical empty .aae
+    files, so identical content means nothing for a sidecar.
   * With --visual (0.2.0), a phase between dedupe and organizing groups
     images that are visually the same photo (see visual.py) and keeps
     only the best copy of each group. Several source folders may be
@@ -53,6 +58,10 @@ IMAGE_EXTENSIONS = {
 }
 
 VIDEO_EXTENSIONS = {".mov", ".mp4", ".m4v", ".avi", ".webm", ".3gp"}
+
+# .aae files are Apple photo-edit sidecars: the adjustment companion
+# of one photo, tied to it by file stem -- not standalone media.
+SIDECAR_EXTENSIONS = {".aae"}
 
 MONTH_ABBR = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -94,6 +103,10 @@ def is_image(path):
 
 def is_video(path):
     return os.path.splitext(path)[1].lower() in VIDEO_EXTENSIONS
+
+
+def is_sidecar(path):
+    return os.path.splitext(path)[1].lower() in SIDECAR_EXTENSIONS
 
 
 def _error_reason(err):
@@ -154,6 +167,55 @@ def find_live_pairs(paths):
         videos = [p for p in group if is_video(p)]
         if len(images) == 1 and len(videos) == 1:
             pairs.append((images[0], videos[0]))
+    return pairs
+
+
+def _stem(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _original_stem(stem):
+    """The stem with the iPhoto original marker removed, or None.
+
+    iPhoto-style libraries mark an original's files with an "O" right
+    after the "IMG_" prefix: IMG_O9732 is the original-side stem of
+    the photo IMG_9732.
+    """
+    if stem.startswith("IMG_O") and len(stem) > len("IMG_O"):
+        return "IMG_" + stem[len("IMG_O"):]
+    return None
+
+
+def find_sidecar_photos(paths):
+    """Pair each .aae edit sidecar among `paths` with its photo.
+
+    Returns a list of (sidecar_path, photo_path). The photo is a media
+    file in the same folder whose stem equals the sidecar's stem; if
+    there is none, the iPhoto original marker is stripped from the
+    sidecar's stem (IMG_O9732 -> IMG_9732) and that stem is tried. An
+    exact-stem match wins when both exist. When several files share
+    the stem (a Live Photo's still and video), the image is the photo.
+    """
+    by_key = {}
+    for path in paths:
+        if is_sidecar(path):
+            continue
+        key = (os.path.dirname(path), _stem(path))
+        by_key.setdefault(key, []).append(path)
+    pairs = []
+    for path in paths:
+        if not is_sidecar(path):
+            continue
+        folder = os.path.dirname(path)
+        candidates = by_key.get((folder, _stem(path)))
+        if not candidates:
+            variant = _original_stem(_stem(path))
+            if variant is not None:
+                candidates = by_key.get((folder, variant))
+        if not candidates:
+            continue
+        images = [p for p in candidates if is_image(p)]
+        pairs.append((path, images[0] if images else candidates[0]))
     return pairs
 
 
@@ -262,7 +324,13 @@ class Runner:
             except OSError as err:
                 self._error(path, _error_reason(err))
                 continue
-            if digest in hashes:
+            if is_sidecar(path):
+                # An .aae sidecar is never a duplicate and never a
+                # dedupe keeper: identical (empty) edit files belong
+                # to different photos, so its digest is not recorded
+                # either -- nothing may be trashed as its duplicate.
+                keepers.append((path, digest))
+            elif digest in hashes:
                 self._trash_duplicate(path, hashes[digest])
             else:
                 hashes[digest] = path
@@ -274,23 +342,47 @@ class Runner:
         # Phase 2: organize the keepers. Live Photo pairs are filed
         # together, on the image's capture date; a pair member trashed
         # in phase 1 simply drops out, and its twin organizes on its own.
+        # An .aae sidecar is filed together with its photo the same
+        # way; a sidecar whose photo is not among the keepers (it was
+        # trashed as a duplicate, or was never in the run) organizes
+        # on its own, by its own date.
         digests = dict(keepers)
         partner = {}
         for image, video in find_live_pairs([p for p, _ in keepers]):
             partner[image] = video
             partner[video] = image
+        sidecar_of = {}         # sidecar path -> its photo's path
+        sidecars_by_photo = {}  # photo path -> [sidecar paths]
+        for aae, photo in find_sidecar_photos([p for p, _ in keepers]):
+            sidecar_of[aae] = photo
+            sidecars_by_photo.setdefault(photo, []).append(aae)
         done = set()
         for path, digest in keepers:
             if path in done:
                 continue
+            if path in sidecar_of:
+                continue  # a companion: filed with its photo below
             done.add(path)
             other = partner.get(path)
             if other is not None and other in digests:
                 done.add(other)
                 if is_image(path):
-                    self._organize_pair(path, digest, other, digests[other])
+                    lead = path
+                    members = [(path, digest), (other, digests[other])]
                 else:
-                    self._organize_pair(other, digests[other], path, digest)
+                    lead = other
+                    members = [(other, digests[other]), (path, digest)]
+            else:
+                lead = path
+                members = [(path, digest)]
+            companions = []
+            for member_path, _member_digest in list(members):
+                for aae in sidecars_by_photo.get(member_path, ()):
+                    companions.append((aae, digests[aae]))
+                    done.add(aae)
+            members += companions
+            if len(members) > 1:
+                self._organize_group(lead, digests[lead], members)
             else:
                 self._organize(path, digest)
         return self.stats
@@ -362,7 +454,10 @@ class Runner:
             return
         # Identical content already filed in this folder -- under any
         # name, by this run or an earlier one -- makes this a duplicate.
-        dupe = self._folder_duplicate(path, target_dir, digest)
+        # Sidecars are exempt: an .aae is never a duplicate.
+        dupe = None
+        if not is_sidecar(path):
+            dupe = self._folder_duplicate(path, target_dir, digest)
         if dupe is not None:
             self._trash_duplicate(path, dupe)
             return
@@ -402,6 +497,8 @@ class Runner:
         for entry in self._folder_entries(target_dir):
             if entry[1] != size:
                 continue
+            if is_sidecar(entry[0]):
+                continue  # a sidecar's content duplicates nothing
             if os.path.abspath(entry[0]) == os.path.abspath(path):
                 continue
             if entry[2] is None:
@@ -413,29 +510,37 @@ class Runner:
                 return entry[0]
         return None
 
-    def _organize_pair(self, image, image_digest, video, video_digest):
-        """File a Live Photo pair together, on the image's capture date.
+    def _organize_group(self, lead, lead_digest, members):
+        """File companions together, on the lead file's capture date.
 
-        Both members take the same collision suffix, if any, so the pair
-        keeps a shared file stem at the destination.
+        A group is a Live Photo pair, a photo with its .aae sidecar,
+        or both. Every member lands in the same month folder and takes
+        the same collision suffix, if any, so shared file stems stay
+        shared. An .aae member is never treated as a duplicate (see
+        find_sidecar_photos).
         """
         try:
-            dt = capture_date(image)
+            dt = capture_date(lead)
         except OSError as err:
-            self._error(image, _error_reason(err))
-            self._organize(video, video_digest)
+            self._error(lead, _error_reason(err))
+            for path, digest in members:
+                if path != lead:
+                    self._organize(path, digest)
             return
         target_dir = os.path.join(
             self.destination, "{:04d}".format(dt.year), MONTH_ABBR[dt.month - 1]
         )
-        members = [(image, image_digest), (video, video_digest)]
         # A member whose content is already filed in this folder under
         # a *different* name is a duplicate and drops out; the other
-        # member is then placed on its own (still on the image's date).
-        # Same-name duplicates are left to the suffix logic below,
-        # which already recognizes them via _pair_fits.
+        # members are then placed on their own (still on the lead's
+        # date). Same-name duplicates are left to the suffix logic
+        # below, which already recognizes them via _group_fits. An
+        # .aae member skips this check: a sidecar is never a duplicate.
         remaining = []
         for path, digest in members:
+            if is_sidecar(path):
+                remaining.append((path, digest))
+                continue
             dupe = self._folder_duplicate(path, target_dir, digest)
             if (dupe is not None
                     and os.path.basename(dupe) != os.path.basename(path)):
@@ -446,7 +551,7 @@ class Runner:
         if not members:
             return
         n = 0
-        while not self._pair_fits(target_dir, members, n):
+        while not self._group_fits(target_dir, members, n):
             n += 1
         for path, digest in members:
             target = os.path.join(
@@ -454,15 +559,18 @@ class Runner:
             if os.path.abspath(path) == os.path.abspath(target):
                 self.stats.skipped += 1  # already exactly where it belongs
             elif os.path.exists(target):
-                # _pair_fits guaranteed identical content here.
+                # _group_fits guaranteed identical content here, and
+                # that an .aae member never reaches this branch.
                 self._trash_duplicate(path, target)
             else:
                 self._place(path, target, digest)
 
-    def _pair_fits(self, target_dir, members, n):
-        """True when suffix `n` works for both members: each target is
+    def _group_fits(self, target_dir, members, n):
+        """True when suffix `n` works for every member: each target is
         free, is the member's own current path, or already holds the
-        member's exact content (making the member a duplicate)."""
+        member's exact content (making the member a duplicate). An
+        .aae member is never a duplicate, so any existing file at its
+        target means this suffix does not fit."""
         for path, digest in members:
             target = os.path.join(
                 target_dir, _suffixed_name(os.path.basename(path), n))
@@ -470,6 +578,8 @@ class Runner:
                 continue
             if not os.path.exists(target):
                 continue
+            if is_sidecar(path):
+                return False
             try:
                 if sha256_of(target) == digest:
                     continue
