@@ -4,19 +4,19 @@ import struct
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from photofold import __version__, cli
-from photofold import core, visual
+from photofold import containers, core, dates, visual
 from photofold.core import Runner, scan_exclude_for
 from photofold.exif import jpeg_capture_date_from_bytes
 
 
-def make_exif_jpeg(dt_text="2019:03:15 10:30:00", payload=b"image-bytes"):
-    """Build minimal JPEG bytes carrying one EXIF DateTimeOriginal."""
+def make_tiff(dt_text="2019:03:15 10:30:00"):
+    """Build a TIFF block carrying one EXIF DateTimeOriginal."""
     date_bytes = dt_text.encode("ascii") + b"\x00"
     # TIFF: header(8) + IFD0(18) + ExifIFD(18) + date string
     exif_ifd_off = 8 + 18
@@ -32,9 +32,79 @@ def make_exif_jpeg(dt_text="2019:03:15 10:30:00", payload=b"image-bytes"):
     tiff += struct.pack("<HHI", 0x9003, 2, len(date_bytes)) + struct.pack("<I", string_off)
     tiff += struct.pack("<I", 0)
     tiff += date_bytes
-    app1 = b"Exif\x00\x00" + bytes(tiff)
+    return bytes(tiff)
+
+
+def make_exif_jpeg(dt_text="2019:03:15 10:30:00", payload=b"image-bytes"):
+    """Build minimal JPEG bytes carrying one EXIF DateTimeOriginal."""
+    app1 = b"Exif\x00\x00" + make_tiff(dt_text)
     seg = b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1
     return b"\xff\xd8" + seg + payload + b"\xff\xd9"
+
+
+_MAC_UNIX_OFFSET = 2082844800  # seconds from 1904-01-01 to 1970-01-01
+
+
+def make_mp4(creation_unix=None, version=0):
+    """Minimal MP4: ftyp + moov/mvhd with the given creation time.
+
+    creation_unix is seconds since the Unix epoch (UTC); the mvhd box
+    stores the value in the QuickTime epoch (1904). None writes zero.
+    """
+    created = (0 if creation_unix is None
+               else int(creation_unix) + _MAC_UNIX_OFFSET)
+    if version == 1:
+        body = (b"\x01\x00\x00\x00" + struct.pack(">Q", created)
+                + struct.pack(">Q", created) + struct.pack(">I", 1000)
+                + struct.pack(">Q", 0))
+    else:
+        body = (b"\x00\x00\x00\x00" + struct.pack(">I", created)
+                + struct.pack(">I", created) + struct.pack(">I", 1000)
+                + struct.pack(">I", 0))
+    mvhd = struct.pack(">I", 8 + len(body)) + b"mvhd" + body
+    moov = struct.pack(">I", 8 + len(mvhd)) + b"moov" + mvhd
+    ftyp = (struct.pack(">I", 24) + b"ftyp" + b"isom"
+            + struct.pack(">I", 0) + b"isomiso2")
+    return ftyp + moov
+
+
+def make_heif(dt_text="2019:03:15 10:30:00"):
+    """Minimal HEIF: ftyp + meta (iinf/iloc) + mdat holding an Exif item.
+
+    The Exif item (item 1) is the 4-byte TIFF offset followed by a TIFF
+    block, stored as the mdat payload; the iloc entry points at it with
+    an absolute file offset.
+    """
+    exif_item = struct.pack(">I", 0) + make_tiff(dt_text)
+    infe_body = (b"\x02\x00\x00\x00" + struct.pack(">HH", 1, 0)
+                 + b"Exif" + b"Exif\x00")
+    infe = struct.pack(">I", 8 + len(infe_body)) + b"infe" + infe_body
+    iinf_body = b"\x00\x00\x00\x00" + struct.pack(">H", 1) + infe
+    iinf = struct.pack(">I", 8 + len(iinf_body)) + b"iinf" + iinf_body
+
+    def iloc(extent_offset):
+        body = bytearray()
+        body += b"\x00\x00\x00\x00"   # version 0 + flags
+        body += bytes([0x44, 0x00])  # 4-byte offsets/lengths, no base
+        body += struct.pack(">H", 1)  # item count
+        body += struct.pack(">H", 1)  # item ID
+        body += struct.pack(">H", 0)  # data reference index
+        body += struct.pack(">H", 1)  # extent count
+        body += struct.pack(">I", extent_offset)
+        body += struct.pack(">I", len(exif_item))
+        return struct.pack(">I", 8 + len(body)) + b"iloc" + bytes(body)
+
+    ftyp_body = b"heic" + struct.pack(">I", 0) + b"mif1heic"
+    ftyp = struct.pack(">I", 8 + len(ftyp_body)) + b"ftyp" + ftyp_body
+    # The iloc box size does not depend on the offset value, so build
+    # once with a placeholder to learn where the mdat payload lands.
+    meta_body = b"\x00\x00\x00\x00" + iinf + iloc(0)
+    meta = struct.pack(">I", 8 + len(meta_body)) + b"meta" + meta_body
+    extent_offset = len(ftyp) + len(meta) + 8  # + the mdat box header
+    meta_body = b"\x00\x00\x00\x00" + iinf + iloc(extent_offset)
+    meta = struct.pack(">I", 8 + len(meta_body)) + b"meta" + meta_body
+    mdat = struct.pack(">I", 8 + len(exif_item)) + b"mdat" + exif_item
+    return ftyp + meta + mdat
 
 
 def write(path, data, mtime=None):
@@ -76,6 +146,96 @@ class TestExifParser(unittest.TestCase):
         self.assertIsNone(jpeg_capture_date_from_bytes(b"not a jpeg at all"))
         self.assertIsNone(jpeg_capture_date_from_bytes(b""))
         self.assertIsNone(jpeg_capture_date_from_bytes(b"\xff\xd8\xff\xd9"))
+
+
+class TestEmbeddedDates(PhotofoldTestCase):
+    """HEIC EXIF and video mvhd dates (0.2.1): embedded beats name/mtime."""
+
+    def test_video_mvhd_version0(self):
+        unix = datetime(2021, 7, 4, 12, 0, 0,
+                        tzinfo=timezone.utc).timestamp()
+        path = write(os.path.join(self.src, "clip.mov"), make_mp4(unix),
+                     mtime=datetime(2026, 12, 1, 12, 0))
+        self.assertEqual(containers.video_capture_date(path),
+                         datetime.fromtimestamp(unix))
+        self.assertEqual(dates.capture_date(path),
+                         datetime.fromtimestamp(unix))
+
+    def test_video_mvhd_version1(self):
+        unix = datetime(2019, 3, 15, 10, 30, 0,
+                        tzinfo=timezone.utc).timestamp()
+        path = write(os.path.join(self.src, "clip.mp4"),
+                     make_mp4(unix, version=1),
+                     mtime=datetime(2026, 12, 1, 12, 0))
+        self.assertEqual(dates.capture_date(path),
+                         datetime.fromtimestamp(unix))
+
+    def test_video_is_filed_by_mvhd_not_mtime(self):
+        unix = datetime(2019, 3, 15, 10, 30, 0,
+                        tzinfo=timezone.utc).timestamp()
+        write(os.path.join(self.src, "IMG_9999.mov"), make_mp4(unix),
+              mtime=datetime(2026, 12, 1, 12, 0))  # export-stamped mtime
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.moved, stats.errors), (1, 0))
+        local = datetime.fromtimestamp(unix)
+        self.assertTrue(os.path.exists(os.path.join(
+            self.dst, str(local.year), core.MONTH_ABBR[local.month - 1],
+            "IMG_9999.mov")))
+
+    def test_video_zero_creation_falls_back_to_filename_date(self):
+        path = write(os.path.join(self.src, "IMG_20210704_120000.mov"),
+                     make_mp4(None), mtime=datetime(2020, 1, 1, 12, 0))
+        self.assertIsNone(containers.video_capture_date(path))
+        self.assertEqual(dates.capture_date(path), datetime(2021, 7, 4))
+
+    def test_video_without_mvhd_falls_back_to_mtime(self):
+        path = write(os.path.join(self.src, "clip.m4v"),
+                     b"not a real video at all",
+                     mtime=datetime(2018, 11, 2, 12, 0))
+        self.assertIsNone(containers.video_capture_date(path))
+        self.assertEqual(dates.capture_date(path),
+                         datetime(2018, 11, 2, 12, 0))
+
+    def test_heic_exif_date_beats_export_mtime(self):
+        path = write(os.path.join(self.src, "IMG_0001.heic"), make_heif(),
+                     mtime=datetime(2026, 12, 1, 12, 0))
+        # sips is patched out: the pure-Python parse must produce it.
+        with mock.patch.object(containers, "sips_creation_date",
+                               return_value=None):
+            self.assertEqual(containers.heic_capture_date(path),
+                             datetime(2019, 3, 15, 10, 30, 0))
+            self.assertEqual(dates.capture_date(path),
+                             datetime(2019, 3, 15, 10, 30, 0))
+
+    def test_heic_is_filed_by_exif_not_mtime(self):
+        write(os.path.join(self.src, "IMG_0002.heic"), make_heif(),
+              mtime=datetime(2026, 12, 1, 12, 0))
+        with mock.patch.object(containers, "sips_creation_date",
+                               return_value=None):
+            stats, _ = self.run_tool()
+        self.assertEqual((stats.moved, stats.errors), (1, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_0002.heic")))
+
+    def test_heic_unparseable_falls_back_to_sips(self):
+        path = write(os.path.join(self.src, "IMG_0003.heic"), b"garbage",
+                     mtime=datetime(2020, 1, 1, 12, 0))
+        with mock.patch.object(containers, "sips_creation_date",
+                               return_value=datetime(2017, 6, 1, 8, 0)):
+            self.assertEqual(dates.capture_date(path),
+                             datetime(2017, 6, 1, 8, 0))
+
+    def test_heic_no_embedded_date_falls_back_to_filename_then_mtime(self):
+        named = write(os.path.join(self.src, "IMG_20210704_120000.heic"),
+                      b"garbage", mtime=datetime(2020, 1, 1, 12, 0))
+        plain = write(os.path.join(self.src, "photo.heic"), b"garbage",
+                      mtime=datetime(2018, 11, 2, 12, 0))
+        with mock.patch.object(containers, "sips_creation_date",
+                               return_value=None):
+            self.assertEqual(dates.capture_date(named),
+                             datetime(2021, 7, 4))
+            self.assertEqual(dates.capture_date(plain),
+                             datetime(2018, 11, 2, 12, 0))
 
 
 class TestOrganize(PhotofoldTestCase):

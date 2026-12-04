@@ -30,6 +30,19 @@ def jpeg_capture_date_from_bytes(data):
         return None
 
 
+def tiff_capture_date(tiff):
+    """Parse the capture date out of a raw TIFF/EXIF block, or None.
+
+    Shared by the JPEG reader above and the HEIF reader in
+    containers.py, where the same TIFF block travels as a metadata
+    item instead of inside a JPEG segment.
+    """
+    try:
+        return _parse_tiff(tiff)
+    except Exception:
+        return None
+
+
 def _parse(data):
     if len(data) < 4 or data[0:2] != b"\xff\xd8":  # SOI
         return None
