@@ -16,9 +16,15 @@ it runs on a stock Mac with no installs.
 ## Usage
 
 ```
-photofold SOURCE DESTINATION [--mode move|copy] [--dry-run] [--log PATH]
+photofold SOURCE... DESTINATION [--mode move|copy] [--dry-run] [--visual] [--log PATH]
+photofold SOURCE... --output DESTINATION [same options]
 ```
 
+* Several source folders may be given in one run (0.2.0): they are
+  scanned in order and deduplicated against each other, so duplicates
+  spanning folders are caught too. With `--output`/`-o`, every
+  positional argument is a source; without it, the last positional
+  argument is the destination.
 * `SOURCE` and `DESTINATION` may be the same folder (in-place mode — this
   is how the original was used: it organized a whole external drive into
   year folders at the drive's own root). Nested layouts are also allowed
@@ -32,9 +38,11 @@ photofold SOURCE DESTINATION [--mode move|copy] [--dry-run] [--log PATH]
 * `--dry-run` prints the planned `MOVE`/`TRASH` lines and a summary of
   planned counts, changing nothing. No log is written unless `--log PATH`
   is given.
-* An existing destination file is never overwritten: same content already
-  at the target makes the incoming file a duplicate; different content
-  gets a ` (1)`, ` (2)`, … suffix.
+* An existing destination file is never overwritten: if the target month
+  folder already holds a file with identical content — under any name,
+  including one filed by an earlier run — the incoming file is a
+  duplicate; different content at the target name gets a ` (1)`,
+  ` (2)`, … suffix.
 * A file already sitting at exactly its target path is counted `skipped`.
 * **Failures are reported, not just counted** (0.1.2). Any file that
   cannot be read, dated, moved, copied or trashed produces an
@@ -46,6 +54,10 @@ photofold SOURCE DESTINATION [--mode move|copy] [--dry-run] [--log PATH]
   name ends in `.photoslibrary` is skipped entirely: its internals are
   managed by Photos.app, not source material, so a stray run against
   `~/Pictures` cannot pull in thumbnails and derivatives.
+* **AppleDouble sidecars are ignored.** Files named `._<name>` — the
+  resource-fork companions macOS writes on non-Apple filesystems such
+  as exFAT — are metadata, never media: they are not scanned, counted,
+  or filed.
 * **Live Photos travel together** (0.1.2). An image and a video sharing
   a file stem in the same folder (e.g. `IMG_1234.heic` + `IMG_1234.mov`)
   are filed using the image's capture date for both, and if a name
@@ -56,6 +68,18 @@ photofold SOURCE DESTINATION [--mode move|copy] [--dry-run] [--log PATH]
 * Trashing is never a hard delete: on macOS the Finder is asked to trash
   the file (falling back to `~/.Trash`); elsewhere files go to a
   `.photofold-trash` folder inside the destination.
+* `--visual` (0.2.0, macOS only) goes beyond byte-identical duplicates:
+  images that are *visually* the same photo — a HEIC original and its
+  JPEG export, a re-compressed copy — are grouped, and only the best
+  copy is kept. The others are trashed in move mode (counted as skipped
+  in copy mode) and logged as `TRASH ... (visual duplicate of ...)`.
+  "Best" means most pixels first, then camera-original formats
+  (HEIC/HEIF/TIFF over JPEG/PNG), then the larger file. Matching is
+  deliberately conservative — two perceptual fingerprints (a gradient
+  hash and an average hash) must *both* be very close, and when in doubt
+  both copies are kept. Images are decoded with the macOS `sips` tool;
+  on other systems, or when an image cannot be decoded, that image is
+  simply never matched. Videos are never visually matched.
 
 Run the tests with:
 
@@ -208,12 +232,13 @@ trashed, no log line) (**guess**, by design).
 
 ```
 photofold/
-  __init__.py     version (0.1.2)
+  __init__.py     version (0.2.0)
   __main__.py     python -m photofold
   cli.py          argument parsing, log writing
   core.py         scan / dedupe / organize / trash / stats
   dates.py        capture-date precedence
   exif.py         minimal stdlib JPEG EXIF reader
+  visual.py       perceptual fingerprints for --visual (sips decoding)
 tests/
   test_photofold.py
 pyproject.toml

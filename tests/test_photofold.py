@@ -10,7 +10,7 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from photofold import __version__, cli
-from photofold import core
+from photofold import core, visual
 from photofold.core import Runner, scan_exclude_for
 from photofold.exif import jpeg_capture_date_from_bytes
 
@@ -58,10 +58,11 @@ class PhotofoldTestCase(unittest.TestCase):
         os.makedirs(self.dst)
         self.collected = []
 
-    def run_tool(self, source=None, dest=None, mode="move", dry_run=False):
+    def run_tool(self, source=None, dest=None, mode="move", dry_run=False,
+                 visual=False):
         runner = Runner(source or self.src, dest or self.dst, mode=mode,
                         dry_run=dry_run, trash_dir=self.trash,
-                        emit=self.collected.append)
+                        emit=self.collected.append, visual=visual)
         return runner.run(), runner
 
 
@@ -323,6 +324,215 @@ class TestLivePhotoPairs(PhotofoldTestCase):
             os.path.join(self.dst, "2021", "Jul", "IMG_1234.heic")))
         self.assertTrue(os.path.exists(
             os.path.join(self.dst, "2021", "Jul", "IMG_1234.mov")))
+
+
+class TestAppleDouble(PhotofoldTestCase):
+    def test_appledouble_sidecars_are_never_scanned(self):
+        sidecar = write(os.path.join(self.src, "._IMG_1.jpg"),
+                        make_exif_jpeg(payload=b"sidecar"))
+        write(os.path.join(self.src, "IMG_1.jpg"), make_exif_jpeg())
+        stats, _ = self.run_tool()
+        # The sidecar is not counted as scanned and produces no error,
+        # even though its extension matches a media type.
+        self.assertEqual((stats.scanned, stats.moved, stats.errors), (1, 1, 0))
+        self.assertTrue(os.path.exists(sidecar))  # left exactly as found
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_1.jpg")))
+
+
+class TestDestinationDedupe(PhotofoldTestCase):
+    def test_later_run_duplicate_under_a_different_name(self):
+        blob = b"video-bytes" * 100
+        when = datetime(2026, 9, 8, 3, 12)
+        write(os.path.join(self.src, "IMG_2897.m4v"), blob, mtime=when)
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.moved, stats.trashed, stats.errors), (1, 0, 0))
+        filed = os.path.join(self.dst, "2026", "Sep", "IMG_2897.m4v")
+        self.assertTrue(os.path.exists(filed))
+
+        # A later run: the same photo arrives again, under a new name.
+        src2 = os.path.join(self.tmp.name, "src2")
+        dupe = write(os.path.join(src2, "IMG_2897 (1).m4v"), blob, mtime=when)
+        stats, runner = self.run_tool(source=src2)
+        self.assertEqual((stats.scanned, stats.moved, stats.trashed,
+                          stats.errors), (1, 0, 1, 0))
+        self.assertFalse(os.path.exists(dupe))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.trash, "IMG_2897 (1).m4v")))
+        # Still exactly one copy at the destination.
+        self.assertEqual(os.listdir(os.path.join(self.dst, "2026", "Sep")),
+                         ["IMG_2897.m4v"])
+        trash_lines = [l for l in runner.lines if l.startswith("TRASH ")]
+        self.assertEqual(trash_lines,
+                         ["TRASH {}  (duplicate of {})".format(dupe, filed)])
+
+    def test_same_size_different_content_is_not_a_duplicate(self):
+        filed = write(os.path.join(self.dst, "2019", "Mar", "pic.jpg"),
+                      make_exif_jpeg(payload=b"A" * 50))
+        write(os.path.join(self.src, "pic.jpg"),
+              make_exif_jpeg(payload=b"B" * 50))  # same size, other bytes
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.moved, stats.trashed, stats.errors), (1, 0, 0))
+        with open(filed, "rb") as fh:
+            self.assertEqual(fh.read(), make_exif_jpeg(payload=b"A" * 50))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "pic (1).jpg")))
+
+
+def make_bmp(width, height, pixel_fn):
+    """Build uncompressed 24-bit BMP bytes.
+
+    pixel_fn(x, y) -> gray value 0-255, with y measured from the top.
+    """
+    stride = ((width * 3 + 3) // 4) * 4
+    pixels = bytearray()
+    for y in range(height - 1, -1, -1):  # BMP rows are bottom-up
+        row = bytearray()
+        for x in range(width):
+            v = pixel_fn(x, y)
+            row += bytes((v, v, v))  # BMP stores B, G, R
+        row += b"\x00" * (stride - width * 3)
+        pixels += row
+    header_size = 14 + 40
+    data = bytearray()
+    data += b"BM" + struct.pack("<IHHI", header_size + len(pixels),
+                                0, 0, header_size)
+    data += struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0,
+                        len(pixels), 2835, 2835, 0, 0)
+    data += pixels
+    return bytes(data)
+
+
+def gradient_pattern(width, height):
+    """A smooth gradient defined in normalized coordinates, so the same
+    function sampled at any resolution describes the same 'photo'."""
+    def fn(x, y):
+        nx = x / (width - 1) if width > 1 else 0
+        ny = y / (height - 1) if height > 1 else 0
+        return min(255, int(200 * nx) + int(55 * ny))
+    return fn
+
+
+def inverted_pattern(width, height):
+    base = gradient_pattern(width, height)
+    return lambda x, y: 255 - base(x, y)
+
+
+def fake_decode_gray(path, width, height):
+    """Simulates sips decoding: parses the file with photofold's own BMP
+    reader and resamples to the requested grid."""
+    with open(path, "rb") as fh:
+        parsed = visual.read_bmp_gray(fh.read())
+    if parsed is None:
+        return None
+    src_w, src_h, rows = parsed
+    return visual._resample(rows, src_w, src_h, width, height)
+
+
+def fake_image_dimensions(path):
+    with open(path, "rb") as fh:
+        parsed = visual.read_bmp_gray(fh.read())
+    if parsed is None:
+        return None
+    return (parsed[0], parsed[1])
+
+
+def fake_sips():
+    """Context manager making the visual module believe sips exists."""
+    return mock.patch.multiple(
+        visual,
+        sips_available=lambda: True,
+        decode_gray=fake_decode_gray,
+        image_dimensions=fake_image_dimensions)
+
+
+class TestVisualDedupe(PhotofoldTestCase):
+    def _write_images(self):
+        mtime = datetime(2020, 5, 5, 12, 0)
+        small = write(os.path.join(self.src, "small.bmp"),
+                      make_bmp(32, 32, gradient_pattern(32, 32)),
+                      mtime=mtime)
+        big = write(os.path.join(self.src, "sub", "big.bmp"),
+                    make_bmp(64, 64, gradient_pattern(64, 64)),
+                    mtime=mtime)
+        other = write(os.path.join(self.src, "other.bmp"),
+                      make_bmp(32, 32, inverted_pattern(32, 32)),
+                      mtime=mtime)
+        return small, big, other
+
+    def test_visual_grouping_keeps_higher_resolution(self):
+        small, big, other = self._write_images()
+        with fake_sips():
+            stats, runner = self.run_tool(visual=True)
+        self.assertEqual((stats.scanned, stats.trashed, stats.moved,
+                          stats.errors), (3, 1, 2, 0))
+        trash_lines = [l for l in runner.lines if l.startswith("TRASH ")]
+        self.assertEqual(trash_lines, [
+            "TRASH {}  (visual duplicate of {})".format(small, big)])
+        self.assertTrue(os.path.exists(os.path.join(self.trash, "small.bmp")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2020", "May", "big.bmp")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2020", "May", "other.bmp")))
+
+    def test_visual_off_by_default(self):
+        self._write_images()
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.trashed, stats.moved), (0, 3))
+
+    def test_visual_without_sips_warns_and_continues(self):
+        write(os.path.join(self.src, "pic.bmp"),
+              make_bmp(16, 16, gradient_pattern(16, 16)),
+              mtime=datetime(2020, 5, 5, 12, 0))
+        with mock.patch.object(visual, "sips_available", lambda: False):
+            stats, _ = self.run_tool(visual=True)
+        self.assertEqual((stats.moved, stats.trashed, stats.errors), (1, 0, 0))
+        self.assertTrue(any("sips" in line for line in self.collected))
+
+
+class TestMultipleSources(PhotofoldTestCase):
+    def setUp(self):
+        super().setUp()
+        self.src2 = os.path.join(self.tmp.name, "src2")
+        os.makedirs(self.src2)
+
+    def test_dedupe_across_sources(self):
+        blob = make_exif_jpeg(payload=b"shared-content")
+        write(os.path.join(self.src, "a.jpg"), blob)
+        write(os.path.join(self.src2, "b.jpg"), blob)  # dupe, other source
+        write(os.path.join(self.src2, "c.jpg"),
+              make_exif_jpeg(payload=b"unique"))
+        runner = Runner([self.src, self.src2], self.dst,
+                        trash_dir=self.trash, emit=self.collected.append)
+        stats = runner.run()
+        self.assertEqual((stats.scanned, stats.trashed, stats.moved),
+                         (3, 1, 2))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "a.jpg")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "c.jpg")))
+
+    def test_cli_positional_sources_then_destination(self):
+        write(os.path.join(self.src, "a.jpg"), make_exif_jpeg())
+        write(os.path.join(self.src2, "b.jpg"),
+              make_exif_jpeg(payload=b"second"))
+        rc = cli.main([self.src, self.src2, self.dst])
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "a.jpg")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "b.jpg")))
+
+    def test_cli_output_flag_makes_all_positionals_sources(self):
+        write(os.path.join(self.src, "a.jpg"), make_exif_jpeg())
+        write(os.path.join(self.src2, "b.jpg"),
+              make_exif_jpeg(payload=b"second"))
+        rc = cli.main([self.src, self.src2, "-o", self.dst])
+        self.assertEqual(rc, 0)
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "a.jpg")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "b.jpg")))
 
 
 if __name__ == "__main__":

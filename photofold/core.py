@@ -16,6 +16,17 @@ Behavior reverse-engineered from the original's run logs (see README.md):
   * scanned counts media files only; non-media files are ignored entirely.
   * Directories whose name ends in .photoslibrary are never descended
     into (0.1.2): a Photos library's internals are not source material.
+  * Files named ._<name> (AppleDouble sidecars, written by macOS on
+    non-Apple filesystems) are never treated as media: they are
+    metadata companions, and they vanish with their real file when it
+    is moved, so counting them only manufactures phantom errors.
+  * Organizing checks the whole target month folder for identical
+    content, not just the same name, so a photo filed by an earlier
+    run is recognized as a duplicate even under a different name.
+  * With --visual (0.2.0), a phase between dedupe and organizing groups
+    images that are visually the same photo (see visual.py) and keeps
+    only the best copy of each group. Several source folders may be
+    scanned in one run and are deduplicated against each other.
 """
 
 import hashlib
@@ -25,7 +36,7 @@ import subprocess
 import sys
 from datetime import datetime
 
-from . import __version__
+from . import __version__, visual
 from .dates import capture_date
 
 # Extensions the original demonstrably handled (from its logs), matched
@@ -98,7 +109,8 @@ def scan_media(source, stats, exclude=None, on_error=None):
     `on_error` is given it is called with the OSError instead, so the
     caller can log it. `exclude` is an absolute path pruned from the
     walk (the destination tree, when the destination sits inside the
-    source). Directories ending in .photoslibrary are never entered.
+    source). Directories ending in .photoslibrary are never entered,
+    and AppleDouble sidecar files (._*) are never yielded.
     """
     def _onerror(err):
         if on_error is not None:
@@ -115,6 +127,8 @@ def scan_media(source, stats, exclude=None, on_error=None):
                  or os.path.abspath(os.path.join(root, d)) != exclude)
         ]
         for name in files:
+            if name.startswith("._"):
+                continue  # AppleDouble sidecar: metadata, never media
             path = os.path.join(root, name)
             if is_media(path):
                 stats.scanned += 1
@@ -199,15 +213,23 @@ def _suffixed_name(name, n):
 
 class Runner:
     def __init__(self, source, destination, mode="move", dry_run=False,
-                 trash_dir=None, emit=print):
-        self.source = source
+                 trash_dir=None, emit=print, visual=False):
+        # `source` is one folder, or a list of folders scanned in order
+        # and deduplicated against each other (0.2.0).
+        if isinstance(source, (list, tuple)):
+            self.sources = list(source)
+        else:
+            self.sources = [source]
+        self.source = self.sources[0] if self.sources else source
         self.destination = destination
         self.mode = mode
         self.dry_run = dry_run
         self.trash_dir = trash_dir
         self.emit = emit
+        self.visual = visual
         self.stats = Stats()
         self.lines = []  # log entry lines (TRASH lines, then MOVE lines)
+        self._folder_cache = {}  # target dir -> [[path, size, digest|None]]
 
     # -- logging ------------------------------------------------------
     def _log(self, line):
@@ -225,10 +247,12 @@ class Runner:
 
     # -- main ---------------------------------------------------------
     def run(self):
-        files = list(scan_media(self.source, self.stats,
-                                exclude=scan_exclude_for(self.source,
-                                                         self.destination),
-                                on_error=self._scan_error))
+        files = []
+        for source in self.sources:
+            files.extend(scan_media(
+                source, self.stats,
+                exclude=scan_exclude_for(source, self.destination),
+                on_error=self._scan_error))
         hashes = {}   # sha256 -> keeper path (original location)
         keepers = []  # (path, hash) in walk order
         # Phase 1: hash everything, trash duplicates.
@@ -243,6 +267,10 @@ class Runner:
             else:
                 hashes[digest] = path
                 keepers.append((path, digest))
+        # Phase 1.5 (--visual): among the survivors, group images that
+        # are visually the same photo and keep only the best copy.
+        if self.visual:
+            keepers = self._visual_dedupe(keepers)
         # Phase 2: organize the keepers. Live Photo pairs are filed
         # together, on the image's capture date; a pair member trashed
         # in phase 1 simply drops out, and its twin organizes on its own.
@@ -267,21 +295,57 @@ class Runner:
                 self._organize(path, digest)
         return self.stats
 
-    def _trash_duplicate(self, path, keeper):
+    def _trash_duplicate(self, path, keeper, kind="duplicate"):
         if self.mode == "copy":
             # In copy mode duplicates are left alone and counted as skipped.
             self.stats.skipped += 1
             return
         self.stats.trashed += 1  # decided; failure adds an error, no TRASH line
         if self.dry_run:
-            self._log("TRASH {}  (duplicate of {})".format(path, keeper))
+            self._log("TRASH {}  ({} of {})".format(path, kind, keeper))
             return
         try:
             trash_file(path, self.destination, self.trash_dir)
         except (OSError, shutil.Error) as err:
             self._error(path, _error_reason(err))
             return
-        self._log("TRASH {}  (duplicate of {})".format(path, keeper))
+        self._log("TRASH {}  ({} of {})".format(path, kind, keeper))
+
+    def _visual_dedupe(self, keepers):
+        """Group visually identical images; keep the best of each group.
+
+        Runs after byte-identical dedupe. Non-images and images that
+        cannot be decoded are always kept. Returns the surviving
+        keepers in their original order.
+        """
+        if not visual.sips_available():
+            self.emit("photofold: --visual needs the macOS 'sips' tool; "
+                      "continuing without visual duplicate detection")
+            return keepers
+        groups = []  # [(representative fingerprint, [(path, digest), ...])]
+        for path, digest in keepers:
+            if not is_image(path):
+                continue
+            fp = visual.fingerprint(path)
+            if fp is None:
+                continue  # undecodable: keep, never matched
+            for rep_fp, members in groups:
+                if visual.visually_same(fp, rep_fp):
+                    members.append((path, digest))
+                    break
+            else:
+                groups.append((fp, [(path, digest)]))
+        dropped = set()
+        for _rep_fp, members in groups:
+            if len(members) < 2:
+                continue
+            keeper = max(members, key=lambda m: visual.keeper_rank(m[0]))
+            for member in members:
+                if member[0] != keeper[0]:
+                    dropped.add(member[0])
+                    self._trash_duplicate(member[0], keeper[0],
+                                          kind="visual duplicate")
+        return [(p, d) for p, d in keepers if p not in dropped]
 
     def _organize(self, path, digest):
         try:
@@ -296,18 +360,58 @@ class Runner:
         if os.path.abspath(path) == os.path.abspath(target):
             self.stats.skipped += 1  # already exactly where it belongs
             return
+        # Identical content already filed in this folder -- under any
+        # name, by this run or an earlier one -- makes this a duplicate.
+        dupe = self._folder_duplicate(path, target_dir, digest)
+        if dupe is not None:
+            self._trash_duplicate(path, dupe)
+            return
         if os.path.exists(target):
-            # Occupied: identical content means this is a duplicate of the
-            # file already at the destination; different content collides.
-            try:
-                same = sha256_of(target) == digest
-            except OSError:
-                same = False
-            if same:
-                self._trash_duplicate(path, target)
-                return
             target = self._suffixed(target_dir, os.path.basename(path))
-        self._place(path, target)
+        self._place(path, target, digest)
+
+    def _folder_entries(self, target_dir):
+        """Cached listing of a destination folder: [path, size, digest]
+        triples, the digest filled in lazily (None until hashed)."""
+        if target_dir not in self._folder_cache:
+            entries = []
+            try:
+                names = os.listdir(target_dir)
+            except OSError:
+                names = []
+            for name in names:
+                entry_path = os.path.join(target_dir, name)
+                try:
+                    if os.path.isfile(entry_path):
+                        entries.append(
+                            [entry_path, os.path.getsize(entry_path), None])
+                except OSError:
+                    continue
+            self._folder_cache[target_dir] = entries
+        return self._folder_cache[target_dir]
+
+    def _folder_duplicate(self, path, target_dir, digest):
+        """Path of a file already in `target_dir` whose content is
+        identical to the incoming file's, or None. Only files with a
+        matching byte size are hashed, and a file is never treated as
+        a duplicate of itself."""
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return None
+        for entry in self._folder_entries(target_dir):
+            if entry[1] != size:
+                continue
+            if os.path.abspath(entry[0]) == os.path.abspath(path):
+                continue
+            if entry[2] is None:
+                try:
+                    entry[2] = sha256_of(entry[0])
+                except OSError:
+                    continue
+            if entry[2] == digest:
+                return entry[0]
+        return None
 
     def _organize_pair(self, image, image_digest, video, video_digest):
         """File a Live Photo pair together, on the image's capture date.
@@ -325,6 +429,22 @@ class Runner:
             self.destination, "{:04d}".format(dt.year), MONTH_ABBR[dt.month - 1]
         )
         members = [(image, image_digest), (video, video_digest)]
+        # A member whose content is already filed in this folder under
+        # a *different* name is a duplicate and drops out; the other
+        # member is then placed on its own (still on the image's date).
+        # Same-name duplicates are left to the suffix logic below,
+        # which already recognizes them via _pair_fits.
+        remaining = []
+        for path, digest in members:
+            dupe = self._folder_duplicate(path, target_dir, digest)
+            if (dupe is not None
+                    and os.path.basename(dupe) != os.path.basename(path)):
+                self._trash_duplicate(path, dupe)
+            else:
+                remaining.append((path, digest))
+        members = remaining
+        if not members:
+            return
         n = 0
         while not self._pair_fits(target_dir, members, n):
             n += 1
@@ -337,7 +457,7 @@ class Runner:
                 # _pair_fits guaranteed identical content here.
                 self._trash_duplicate(path, target)
             else:
-                self._place(path, target)
+                self._place(path, target, digest)
 
     def _pair_fits(self, target_dir, members, n):
         """True when suffix `n` works for both members: each target is
@@ -358,7 +478,7 @@ class Runner:
             return False
         return True
 
-    def _place(self, path, target):
+    def _place(self, path, target, digest=None):
         """Move or copy `path` to the decided `target`, and log it."""
         if self.mode == "move":
             self.stats.moved += 1
@@ -377,6 +497,16 @@ class Runner:
             self._error(path, _error_reason(err))
             return
         self._log_op(path, target)
+        if digest is not None:
+            # Keep the folder cache truthful: later files in this run
+            # can match against the placed file without re-reading it.
+            entries = self._folder_cache.get(os.path.dirname(target))
+            if entries is not None:
+                try:
+                    entries.append(
+                        [target, os.path.getsize(target), digest])
+                except OSError:
+                    pass
 
     def _suffixed(self, target_dir, name):
         stem, ext = os.path.splitext(name)
@@ -411,6 +541,8 @@ def scan_exclude_for(source, destination):
 
 
 def build_log_text(source, destination, mode, started, lines, stats):
+    if isinstance(source, (list, tuple)):
+        source = ", ".join(source)
     out = [
         "photofold {}".format(__version__),
         "started: {}".format(started.isoformat(timespec="seconds")),
