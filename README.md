@@ -65,6 +65,14 @@ photofold SOURCE... --output DESTINATION [same options]
   same suffix so the pair keeps a shared stem. Duplicate handling stays
   per file: if one member is trashed as a duplicate, its twin already
   exists at the destination, and the other member still organizes.
+* **HEIC and video dates come from inside the file** (0.2.1). A
+  HEIC/HEIF image carries the same EXIF capture date as a JPEG, stored
+  as a metadata item in its container, and a QuickTime/MP4 video
+  (.mov/.mp4/.m4v) carries a container creation time; both are read
+  directly and outrank the file name and modification time. (On a Mac,
+  a HEIC the built-in parser cannot handle falls back to the `sips`
+  creation value.) An export that stamps files with the export time
+  therefore no longer drags a whole batch into the export month.
 * Trashing is never a hard delete: on macOS the Finder is asked to trash
   the file (falling back to `~/.Trash`); elsewhere files go to a
   `.photofold-trash` folder inside the destination.
@@ -152,10 +160,12 @@ extension list.
 
 ### 2. Where the date comes from
 
-Precedence, as implemented: **EXIF DateTimeOriginal → date in the file
-name → file modification time.** The logs prove the first and last steps
-and the *relative* order of EXIF vs. filename; the filename-vs-mtime order
-is unobservable in the logs (see below).
+Precedence, as implemented: **embedded capture date (EXIF
+DateTimeOriginal for JPEG and HEIC/HEIF; container `creation_time` for
+QuickTime/MP4 videos) → date in the file name → file modification
+time.** The logs prove the first and last steps and the *relative*
+order of EXIF vs. filename; the filename-vs-mtime order is
+unobservable in the logs (see below).
 
 * **EXIF beats the file name.** Files named `2015-08-25 NNN.JPG` split
   across destinations: low numbers landed in `2015/Aug`, higher numbers in
@@ -178,10 +188,17 @@ is unobservable in the logs (see below).
   `Screenshot from 2016-06-02 ...`), ranked between EXIF and mtime: where
   a name date and an mtime genuinely disagree, the original's behavior is
   unknown and the name is the better signal for camera/phone files.
-* Video container metadata (QuickTime `creation_time`) is **not** parsed
-  (**guess** — the logs show videos behaving like mtime files, and there
-  is no evidence the original read container atoms). Videos fall back to
-  filename date, then mtime.
+* Video container metadata (QuickTime `creation_time`) was apparently
+  **not** parsed by the original (**guess** — the logs show videos
+  behaving like mtime files, and there is no evidence the original read
+  container atoms), and HEIC EXIF was likewise out of reach (the
+  original's parser, like this rebuild's at first, read JPEG only).
+  Since 0.2.1 this rebuild reads both — the `mvhd` creation time for
+  .mov/.mp4/.m4v and the EXIF item inside HEIC/HEIF containers. That is
+  a deliberate deviation from the original: an export that stamps mtime
+  with the export time otherwise files every video and HEIC under the
+  export month instead of the month it was shot, which real runs
+  against Photos exports showed happening in bulk.
 
 The destination layout is `<destination>/<YYYY>/<Mon3>/<filename>` with
 fixed English month abbreviations (`Jan`…`Dec`).
