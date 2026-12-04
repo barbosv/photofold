@@ -486,6 +486,79 @@ class TestLivePhotoPairs(PhotofoldTestCase):
             os.path.join(self.dst, "2021", "Jul", "IMG_1234.mov")))
 
 
+class TestAaeSidecars(PhotofoldTestCase):
+    def test_identical_aae_files_are_never_duplicates(self):
+        empty_edit = b"empty adjustment data"
+        write(os.path.join(self.src, "IMG_0001.jpg"),
+              make_exif_jpeg(payload=b"photo-one"))
+        write(os.path.join(self.src, "IMG_0001.aae"), empty_edit)
+        write(os.path.join(self.src, "IMG_0002.jpg"),
+              make_exif_jpeg("2020:06:20 09:00:00", payload=b"photo-two"))
+        write(os.path.join(self.src, "IMG_0002.aae"), empty_edit)
+        stats, _ = self.run_tool()
+        # The two .aae files are byte-identical but belong to different
+        # photos: neither is trashed, and each lands in its own photo's
+        # month folder.
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (0, 4, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_0001.aae")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2020", "Jun", "IMG_0002.aae")))
+
+    def test_aae_follows_heic_embedded_date(self):
+        write(os.path.join(self.src, "IMG_0007.heic"), make_heif(),
+              mtime=datetime(2026, 12, 1, 12, 0))
+        write(os.path.join(self.src, "IMG_0007.aae"), b"adjustments",
+              mtime=datetime(2026, 12, 1, 12, 0))
+        with mock.patch.object(containers, "sips_creation_date",
+                               return_value=None):
+            stats, _ = self.run_tool()
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (0, 2, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_0007.heic")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_0007.aae")))
+
+    def test_aae_matches_photo_with_iphoto_original_stem(self):
+        write(os.path.join(self.src, "IMG_9732.jpg"), make_exif_jpeg())
+        write(os.path.join(self.src, "IMG_O9732.aae"), b"adjustments")
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (0, 2, 0))
+        # The sidecar keeps its own name in its photo's month folder.
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_O9732.aae")))
+
+    def test_orphan_aae_files_by_mtime_and_is_never_a_duplicate(self):
+        blob = b"empty adjustment data"
+        # Identical content already filed in the would-be month folder
+        # must not make the orphan a duplicate.
+        write(os.path.join(self.dst, "2018", "Nov", "OTHER.aae"), blob)
+        write(os.path.join(self.src, "IMG_5555.aae"), blob,
+              mtime=datetime(2018, 11, 2, 12, 0))
+        stats, _ = self.run_tool()
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (0, 1, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2018", "Nov", "IMG_5555.aae")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2018", "Nov", "OTHER.aae")))
+
+    def test_aae_of_a_duplicate_photo_organizes_on_its_own(self):
+        blob = make_exif_jpeg(payload=b"same-photo")
+        write(os.path.join(self.src, "IMG_2000.jpg"), blob)
+        write(os.path.join(self.src, "sub", "IMG_2000.jpg"), blob)
+        write(os.path.join(self.src, "sub", "IMG_2000.aae"), b"adjustments",
+              mtime=datetime(2020, 5, 5, 12, 0))
+        stats, _ = self.run_tool()
+        # The sub/ photo is trashed as a duplicate of the keeper; its
+        # sidecar is not. With no keeper photo in its own folder, the
+        # sidecar files solo, by its own mtime.
+        self.assertEqual((stats.trashed, stats.moved, stats.errors), (1, 2, 0))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2019", "Mar", "IMG_2000.jpg")))
+        self.assertTrue(os.path.exists(
+            os.path.join(self.dst, "2020", "May", "IMG_2000.aae")))
+
+
 class TestAppleDouble(PhotofoldTestCase):
     def test_appledouble_sidecars_are_never_scanned(self):
         sidecar = write(os.path.join(self.src, "._IMG_1.jpg"),
